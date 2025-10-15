@@ -1,0 +1,165 @@
+-- Expanded loader / wrapper for remote script execution
+-- Features:
+--  * safe fetch with pcall
+--  * optional caching to avoid repeated downloads
+--  * size/empty checks
+--  * "reload" function to re-fetch & re-run
+--  * execution in pcall to catch runtime errors
+--  * basic logging / debug toggle
+
+local REMOTE_URL = "https://pastefy.app/sgyVgDOQ/raw" -- original URL
+local FETCH_TIMEOUT = 10 -- seconds (note: depends on executor environment)
+local MAX_BYTES = 20000 -- safety limit: don't execute extremely large payloads
+local AUTO_EXECUTE = true -- set false to fetch but not auto-run
+
+-- storage for cached script (if you want caching)
+if not _G.__RemoteScriptCache then
+    _G.__RemoteScriptCache = {}
+end
+
+local HttpGet = (function()
+    -- prefer the common pattern used in many executors
+    if game and game.HttpGet then
+        return function(url)
+            return game:HttpGet(url)
+        end
+    else
+        -- fallback if some environment provides a global http_get
+        if syn and syn.request then
+            return function(url)
+                local r = syn.request({ Url = url, Method = "GET" })
+                return r and r.Body or nil
+            end
+        elseif http and http.get then
+            return function(url)
+                return http.get(url)
+            end
+        else
+            error("No supported HttpGet function found in this environment.")
+        end
+    end
+end)()
+
+local function log(...)
+    print("[RemoteLoader]", ...)
+end
+
+local function warnLog(...)
+    warn("[RemoteLoader]", ...)
+end
+
+local function fetchRemote(url, useCache)
+    if useCache and _G.__RemoteScriptCache[url] then
+        log("Using cached copy for:", url)
+        return _G.__RemoteScriptCache[url]
+    end
+
+    local ok, body = pcall(function()
+        -- call the chosen HttpGet implementation
+        return HttpGet(url)
+    end)
+
+    if not ok then
+        warnLog("Failed to fetch remote script:", tostring(body))
+        return nil, "fetch_failed"
+    end
+
+    if not body or type(body) ~= "string" then
+        warnLog("Empty or invalid response from:", url)
+        return nil, "invalid_response"
+    end
+
+    if #body == 0 then
+        warnLog("Fetched script is empty.")
+        return nil, "empty_script"
+    end
+
+    if #body > MAX_BYTES then
+        warnLog(("Fetched script too large (%d bytes) - max allowed %d"):format(#body, MAX_BYTES))
+        return nil, "too_large"
+    end
+
+    -- optional cache
+    _G.__RemoteScriptCache[url] = body
+    log(("Fetched %d bytes from %s"):format(#body, url))
+    return body
+end
+
+local function safeExecute(codeStr, contextName)
+    contextName = contextName or "remote-script"
+    if type(codeStr) ~= "string" then
+        warnLog("safeExecute: code must be a string.")
+        return false, "not_string"
+    end
+
+    local func, loadErr = loadstring(codeStr)
+    if not func then
+        warnLog("loadstring error:", tostring(loadErr))
+        return false, ("load_error: %s"):format(tostring(loadErr))
+    end
+
+    -- run in pcall to catch runtime errors
+    local ok, resultOrErr = pcall(function()
+        return func()
+    end)
+
+    if not ok then
+        warnLog(("Runtime error executing %s: %s"):format(contextName, tostring(resultOrErr)))
+        return false, ("runtime_error: %s"):format(tostring(resultOrErr))
+    end
+
+    log(("Successfully executed %s"):format(contextName))
+    return true, resultOrErr
+end
+
+-- Public API
+local RemoteLoader = {}
+
+function RemoteLoader.fetch(useCache)
+    return fetchRemote(REMOTE_URL, useCache)
+end
+
+function RemoteLoader.run(useCache)
+    local code, err = fetchRemote(REMOTE_URL, useCache)
+    if not code then
+        warnLog("run aborted - fetch error:", err)
+        return false, err
+    end
+    return safeExecute(code, REMOTE_URL)
+end
+
+function RemoteLoader.reload()
+    -- clear cache and re-run
+    _G.__RemoteScriptCache[REMOTE_URL] = nil
+    log("Cache cleared for URL, reloading...")
+    return RemoteLoader.run(false)
+end
+
+function RemoteLoader.info()
+    return {
+        url = REMOTE_URL,
+        cached = _G.__RemoteScriptCache[REMOTE_URL] and true or false,
+        last_size = _G.__RemoteScriptCache[REMOTE_URL] and #_G.__RemoteScriptCache[REMOTE_URL] or 0
+    }
+end
+
+-- convenience quick-run (mirrors original one-liner)
+if AUTO_EXECUTE then
+    local ok, res = RemoteLoader.run(true)
+    if not ok then
+        warnLog("AUTO_EXECUTE failed:", res)
+    end
+else
+    log("AUTO_EXECUTE disabled. Use RemoteLoader.run() or RemoteLoader.reload().")
+end
+
+-- expose to global so you can call from command bar / console
+_G.RemoteLoader = RemoteLoader
+
+-- Example usage:
+-- _G.RemoteLoader.run(true)      -- fetch (use cache if exists) and run
+-- _G.RemoteLoader.reload()       -- force re-fetch and run
+-- print(require'debug' or "no debug") -- <- just an example for interactive testing
+
+-- Final log
+log("RemoteLoader ready. Use _G.RemoteLoader.run(), _G.RemoteLoader.reload(), or inspect _G.RemoteLoader.info().")
